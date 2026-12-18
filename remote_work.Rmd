@@ -1,0 +1,310 @@
+---
+title: "Predicting work-from-home rates in North Carolina"
+subtitle: "MSc Data Science and Marketing Analytics · Group assignment"
+author: "Original R analysis by Darya Klincheva"
+params:
+  refit: false
+output:
+  html_document:
+    self_contained: true
+    theme: null
+    highlight: null
+    mathjax: null
+---
+
+```{r setup, include=FALSE}
+library(ggplot2)
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = TRUE, fig.align = "center",
+                      fig.width = 10.5, fig.height = 5.45, dpi = 144, out.width = "100%")
+if (isTRUE(params$refit)) {
+  source("analysis.R", local = TRUE)
+  results <- run_analysis("a2_data_group_9.csv")
+} else {
+  results <- jsonlite::read_json("summary.json", simplifyVector = TRUE)
+}
+sample_info <- results$sample
+score <- results$performance$overall
+dec <- results$performance$deciles
+top <- tail(dec, 1)
+lists <- results$review
+pca <- results$pca
+spectrum <- pca$spectrum
+county <- results$county
+assoc <- results$exploratory$associations
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d)
+pct <- function(x, d = 1) paste0(fmt(x, d), "%")
+comma <- function(x) format(x, trim = TRUE, big.mark = ",")
+stopifnot(nrow(dec) == 10, sum(dec$n) == results$test_n, all(dec$n == 50),
+          all(diff(lists$ols) >= 0), all(diff(lists$pcr) >= 0),
+          abs(sqrt(mean(dec$ols_rmse^2)) - score$rmse[2]) < 1e-7,
+          abs(sqrt(mean(dec$pcr_rmse^2)) - score$rmse[3]) < 1e-7)
+```
+
+An electricity utility wants to identify areas where remote work could affect daytime demand. Can neighbourhood characteristics help it choose where to investigate first? This analysis estimates the percentage of workers who worked from home in each census tract. Electricity consumption was outside the dataset.
+
+<div class="lead">
+
+**Both models underestimated the highest rates.** In the 50 test tracts with the most remote work, the observed share averaged `r pct(top$observed)`. Ordinary regression and principal component regression predicted averages of `r pct(top$ols_mean)` and `r pct(top$pcr_mean)`.
+
+</div>
+
+## 1. Where did predictions miss the mark?
+
+I compared ordinary least squares (OLS) using all 35 predictors with principal component regression (PCR) using seven combinations of those predictors. Each model learned from `r comma(results$train_n)` tracts. I then evaluated it on the same `r results$test_n` unseen tracts.
+
+```{r overall}
+knitr::kable(data.frame(Model = score$model, RMSE = fmt(score$rmse), MAE = fmt(score$mae)),
+             col.names = c("Estimate", "Root mean squared error", "Mean absolute error"),
+             align = "lrr")
+```
+
+Both errors are in percentage points. The training mean gives every tract the same estimate. Root mean squared error (RMSE) puts more weight on large misses. The gap between the fitted models was just **`r fmt(score$rmse[3] - score$rmse[2])` points**.
+
+```{r main-chart, fig.alt="The two models have their largest errors in the highest observed work-from-home decile. RMSE rises to 14.1 for OLS and 14.8 for PCR."}
+errors <- rbind(data.frame(decile = dec$decile, model = "OLS", error = dec$ols_rmse),
+                data.frame(decile = dec$decile, model = "PCR", error = dec$pcr_rmse))
+errors$x <- errors$decile + ifelse(errors$model == "OLS", -0.185, 0.185)
+focus <- subset(errors, decile == 10)
+focus$label_x <- focus$x + c(-.08, .08)
+colours <- c(OLS = "#175582", PCR = "#BE4A24")
+p <- ggplot(errors, aes(x, error, fill = model)) +
+  annotate("rect", xmin = 9.48, xmax = 10.54, ymin = 0, ymax = 16.6, fill = "#F1F5F8") +
+  geom_hline(yintercept = c(0, 5, 10, 15), colour = "#D9E3EA", linewidth = .42) +
+  geom_col(width = .33) +
+  geom_text(data = focus, aes(x = label_x, label = sprintf("%.1f", error), colour = model),
+            vjust = -0.58, size = 4.35, fontface = "bold", show.legend = FALSE) +
+  scale_fill_manual(values = colours, labels = c("Ordinary least squares", "Principal component regression")) +
+  scale_colour_manual(values = colours, guide = "none") +
+  scale_x_continuous(limits = c(.48, 10.56), breaks = 1:10, expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0, 16.6), breaks = c(0, 5, 10, 15), expand = c(0, 0)) +
+  labs(title = "Errors peaked where working from home was most common",
+       subtitle = "Root mean squared error in percentage points   /   50 census tracts per group",
+       fill = NULL, y = NULL, x = "Observed work-from-home rate, from lowest (1) to highest (10)") +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid = element_blank(), plot.title.position = "plot",
+        plot.background = element_rect(fill = "white", colour = NA),
+        plot.margin = margin(21, 27, 19, 22), axis.text = element_text(colour = "#3B5366", size = 12),
+        axis.title.x = element_text(margin = margin(t = 12), colour = "#3B5366", size = 12),
+        plot.title = element_text(size = 18.5, face = "bold", colour = "#122F46"),
+        plot.subtitle = element_text(size = 12.5, colour = "#465D71", margin = margin(6, 0, 5, 0)),
+        legend.position = "top", legend.justification = "left", legend.margin = margin(5,0,8,0),
+        legend.text = element_text(size = 11.5, colour = "#193A52", margin = margin(0,11,0,5)), legend.key.size = grid::unit(15, "pt"))
+ggsave("errors_by_decile.png", p, width = 10.5, height = 5.45, dpi = 160, bg = "white")
+p
+```
+
+I ranked the test tracts by their observed rates **after** making predictions. In the highest tenth, RMSE exceeded twice the overall value for both models. Grouping by the outcome can itself make extreme groups look harder to predict. A utility would have to choose areas before seeing those outcomes.
+
+## 2. How many areas should a utility review?
+
+An additional ranking exercise tests that decision. Each model ranks the 500 tracts by its predictions alone. The slider changes how many it selects. A selection counts as a hit if the tract was among the 50 highest observed rates.
+
+<div class="costbox" id="review-box" data-ols="`r paste(lists$ols, collapse=',')`" data-pcr="`r paste(lists$pcr, collapse=',')`" data-target="`r top$n`" data-total="`r results$test_n`">
+<label for="capacity">Number of tracts to review</label>
+<div class="range"><input type="range" min="10" max="150" step="10" value="50" id="capacity" aria-describedby="review-explanation"><output id="capacity-label" for="capacity">50</output></div>
+<div id="review-explanation">How many of the 50 highest-rate tracts does each list include?</div>
+<div class="costs">
+<div><span>Ordinary least squares</span><strong id="hits-ols">32 of 50</strong></div>
+<div><span>Seven components</span><strong id="hits-pcr">32 of 50</strong></div>
+</div>
+<div id="verdict" aria-live="polite">A random list of 50 would include 5 on average.</div>
+</div>
+
+<script>
+(function () {
+  const panel = document.getElementById('review-box').dataset;
+  const slider = document.getElementById('capacity');
+  const ols = panel.ols.split(',').map(Number);
+  const pcr = panel.pcr.split(',').map(Number);
+  const target = Number(panel.target), total = Number(panel.total);
+  function put(id, value) { document.getElementById(id).textContent = value }
+  function update() {
+    const count = Number(slider.value);
+    const i = (count - Number(slider.min)) / Number(slider.step);
+    put('capacity-label', count);
+    put('hits-ols', ols[i] + ' of ' + target);
+    put('hits-pcr', pcr[i] + ' of ' + target);
+    put('verdict', 'A random list of ' + count + ' would include ' +
+        (count * target / total) + ' on average.');
+  }
+  slider.addEventListener('input', update);
+  update();
+}());
+</script>
+
+With 50 reviews, each model found **32 of the 50** highest-rate tracts, compared with five expected by chance. With 100 reviews, OLS found 40 and PCR found 41. This illustrates the trade-off between review capacity and coverage. Local electricity data would still be needed to assess demand.
+
+### Would the models work in unfamiliar counties?
+
+All `r county$test_counties` counties in the original test set were also represented in training. As a separate check, I divided the `r county$counties` training counties into ten groups. For each group I fitted both models on the other counties, including fresh standardisation and principal components, and predicted the held-out tracts. The component count stayed fixed at seven.
+
+```{r geographic-check}
+knitr::kable(data.frame(Model = score$model, Random = fmt(score$rmse),
+                        County = fmt(county$rmse)),
+             col.names = c("Estimate", "Random test RMSE", "County holdout RMSE"),
+             align = "lrr")
+```
+
+Both models had higher errors when entire counties were held out. The two evaluations use different tracts and training sizes, so the difference cannot be attributed to geography alone. Neither evaluation tests a future year.
+
+## 3. What did seven components capture?
+
+The predictors overlap. For example, the share of residents with a bachelor's degree or higher and the share of jobs in management and related occupations have a correlation of `r fmt(results$exploratory$pairs$r[1])` across the cleaned sample. Principal component analysis (PCA) combines correlated variables into uncorrelated dimensions.
+
+I standardised all 35 predictors using the training data. Seven eigenvalues exceeded one, so I kept those seven components under the Kaiser criterion. They explain **`r pct(100 * spectrum$cumulative[pca$k])` of the variation in the predictors**. The work-from-home share did not enter the PCA.
+
+```{r spectrum, fig.height=4.4, fig.alt="Cumulative predictor variance reaches 69 percent with seven components and about 81 percent with twelve components."}
+points <- spectrum[c(pca$k, pca$k80), ]
+ggplot(spectrum, aes(component, cumulative * 100)) +
+  geom_hline(yintercept = 80, linetype = "dashed", colour = "#879CAC") +
+  geom_line(colour = "#175582", linewidth = 1.25) +
+  geom_segment(data = points, aes(xend = component, yend = 0), colour = "#CFDDE6") +
+  geom_point(data = points, colour = "#BE4A24", size = 3.5) +
+  geom_text(data = points, aes(label = paste0(component, " PCs · ", pct(cumulative*100))),
+            hjust = -.09, vjust = 1.7, size = 4.5, fontface = "bold", colour = "#952F11") +
+  scale_x_continuous(breaks = c(1, 3, 7, 12, 20, 25, 30, 35)) +
+  scale_y_continuous(limits = c(0, 102), breaks = seq(0, 100, 20)) +
+  labs(x = "Number of principal components", y = "Cumulative variance (%)") +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+        panel.grid.major.y = element_line(colour = "#E1EAF0"),
+        axis.title = element_text(colour = "#254963"), plot.margin = margin(12,18,8,8))
+```
+
+It took `r pca$k80` components to reach 80% of predictor variance. Keeping the first seven reduced the number of regression terms, although calculating those terms still requires all 35 original variables. The ten-fold training RMSE for seven components was `r fmt(tail(results$performance$cv_rmse, 1))` points.
+
+### Three patterns in the training sample
+
+The cells show correlations between original predictors and component scores. The first component separates tracts by education, occupations and income. The second reflects housing type, while the third reflects age and household composition.
+
+```{r loadings, fig.height=5.55, fig.alt="Selected correlations with the first three components show differences in education, housing type and age."}
+keys <- c("pct_bachelor_plus", "occ_mgmt_sci", "med_hh_income", "pct_hs",
+          "pct_owner", "pct_detached", "pct_large_bldg",
+          "pct_under18", "hh_size", "pct_65plus")
+labels <- c("Bachelor’s degree or higher", "Management and related jobs", "Household income",
+            "High school as highest degree", "Owner-occupied homes", "Detached homes",
+            "Large apartment buildings", "Under age 18", "Household size", "Age 65 and over")
+corr <- pca$loadings[match(keys, pca$loadings$term), c("PC1", "PC2", "PC3")]
+tiles <- stack(corr)
+tiles$feature <- factor(rep(labels, 3), levels = rev(labels))
+ggplot(tiles, aes(ind, feature)) +
+  geom_tile(aes(fill = values), colour = "white", linewidth = 1) +
+  geom_text(aes(label = sprintf("%.2f", values), colour = abs(values) > .57),
+            size = 4.5, fontface = "bold") +
+  scale_fill_gradient2(low = "#A73D20", mid = "#F4F7F9", high = "#15547D",
+                       midpoint = 0, limits = c(-1, 1), guide = "none") +
+  scale_colour_manual(values = c("FALSE" = "#123146", "TRUE" = "white"), guide = "none") +
+  scale_x_discrete(position = "top", expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(x = NULL, y = NULL) + theme_minimal(base_size = 14) +
+  theme(panel.grid = element_blank(), axis.text = element_text(colour = "#23415A"),
+        axis.text.x = element_text(face = "bold"))
+```
+
+The first component explained `r pct(spectrum$cumulative[1] * 100)` of predictor variance. A 95% percentile interval from `r comma(pca$bootstrap_n)` bootstrap samples ran from `r pct(100 * pca$ci[1])` to `r pct(100 * pca$ci[2])`. Each resample drew individual training tracts with replacement. The interval does not account for spatial dependence or the survey design.
+
+## 4. Data and interpretation
+
+The [U.S. Census Bureau's 2020–2024 American Community Survey](https://www.census.gov/data/developers/data-sets/acs-5year/2024.html) provides five-year estimates. The outcome is the percentage of workers aged 16 or older who worked from home. A tract is the unit of analysis. Each tract receives equal weight, so these figures are averages across neighbourhoods.
+
+I distinguished `r sample_info$existing_na` existing missing entries from `r sample_info$missing_codes` additional entries coded `-666666666`. Of `r comma(sample_info$raw)` tracts, I excluded `r sample_info$population_excluded` with fewer than 500 residents and `r sample_info$incomplete_excluded` more with incomplete data. The remaining **`r comma(sample_info$final)` tracts** had a mean work-from-home rate of `r pct(sample_info$mean_share)` and a median of `r pct(sample_info$median_share)`. The results may transfer poorly to small or incomplete tracts.
+
+Across this sample, the strongest positive association with working from home was the share with a bachelor's degree or higher (r = `r fmt(assoc$r[assoc$term=="pct_bachelor_plus"])`). Neighbourhood correlations cannot explain why an individual worker works from home.
+
+<details>
+<summary>Explore the distributions and transformation check</summary>
+
+```{r housing, fig.height=3.85, fig.alt="Histograms showing the distributions of median household income and median home value across tracts."}
+housing <- rbind(transform(results$exploratory$income, measure = "Median household income"),
+                 transform(results$exploratory$property, measure = "Median home value"))
+housing$half_width <- ave(housing$middle, housing$measure,
+                          FUN = function(m) min(diff(sort(m))) / 2)
+ggplot(housing) +
+  geom_rect(aes(xmin = (middle - half_width) / 1000,
+                xmax = (middle + half_width) / 1000, ymin = 0, ymax = count),
+            fill = "#175582", colour = "white", linewidth = .24) +
+  facet_wrap(~measure, scales = "free_x") +
+  labs(x = "Thousands of US dollars", y = "Census tracts") +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid.minor = element_blank(), strip.text = element_text(face = "bold"),
+        panel.spacing = grid::unit(1.6, "lines"))
+```
+
+I retained the `r sample_info$income_at_max` tracts at the maximum reported median income. Repeating the training PCA after log-transforming ten right-skewed variables gave `r pca$k_log` components above an eigenvalue of one. The first seven then explained `r pct(100 * spectrum$log_cumulative[7])` of predictor variance. The main model kept the original scales before standardisation.
+
+</details>
+
+<details>
+<summary>Review all ten groups of test tracts</summary>
+
+```{r decile-table}
+knitr::kable(data.frame(Group = dec$decile, Observed = pct(dec$observed),
+                        OLS = pct(dec$ols_mean), PCR = pct(dec$pcr_mean),
+                        OLSerror = fmt(dec$ols_rmse), PCRerror = fmt(dec$pcr_rmse)),
+             col.names = c("Group", "Observed", "OLS mean", "PCR mean", "OLS RMSE", "PCR RMSE"),
+             align = "rrrrrr")
+```
+
+The two linear models can produce values outside the feasible percentage range. PCR produced `r score$outside_range[3]` such estimates. The metrics retain the original predictions without clipping.
+
+</details>
+
+### Credits and reproducibility
+
+Darya Klincheva wrote the R code for the original assignment. The accompanying course report was a joint submission by four students. This portfolio edition adds the training-mean benchmark, mean absolute error, interactive review exercise and county validation.
+
+The course CSV stays private. `r if (isTRUE(params$refit)) "This report used a local refit." else "This report uses saved aggregate results. It contains no individual tract records."`
+
+The estimates used `r results$software`.
+
+<details>
+<summary>View the R analysis</summary>
+
+```{r code, echo=TRUE, eval=FALSE, code=readLines("analysis.R",warn=FALSE)}
+```
+
+</details>
+
+<style>
+body{max-width:890px;padding:36px 6% 64px;margin:auto;font:17px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:#263f51;background:#fff}
+body:before{content:"";display:block;width:78px;height:5px;background:#b84521;margin:0 0 21px}
+h1,h2,h3,h4{color:#132f43;line-height:1.2}
+h1.title{font-size:clamp(31px,5vw,44px);max-width:765px;letter-spacing:-1px;margin:0 0 14px}
+h3.subtitle,h4.author{font-size:16px;font-weight:500;color:#506879;margin:5px 0}
+h4.author{color:#175582;font-weight:650;margin-bottom:29px}
+h2{border-top:1px solid #d8e1e6;padding-top:21px;margin:37px 0 14px;font-size:25px;letter-spacing:-.35px}
+h3{font-size:20px;margin:27px 0 13px}
+.lead{border-left:4px solid #175582;background:#edf5fa;padding:14px 20px}
+.lead p{margin:0}
+a,summary{color:#11577C;text-underline-offset:3px}
+pre,code{font:14px/1.55 ui-monospace,Menlo,Consolas,monospace}
+code{background:#eff5f6;padding:2px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{padding:12px 16px;overflow-x:auto;background:#f3f7f8;border-radius:6px}
+pre code{background:none;padding:0;white-space:pre}
+summary{cursor:pointer;font-weight:650;text-decoration:underline}
+table{width:100%;border-collapse:collapse;font-size:15.5px;line-height:1.35;margin:20px 0;font-variant-numeric:tabular-nums}
+td,th{border-bottom:1px solid #dbe5eb;padding:11px 10px}
+th{background:#ebf2f5;color:#193c50}
+tr:nth-child(even) td{background:#f8fafb}
+img{display:block;max-width:100%;height:auto;margin:17px auto}
+.costbox{padding:22px 26px;margin:22px 0;border-radius:8px;background:#143247;color:white}
+.costbox p{margin:0}
+.costbox label{font-size:18px;font-weight:600}
+.range,.costs{display:flex;align-items:center;gap:22px}
+input[type=range]{min-width:0;flex:1 1 auto;margin:18px 0;accent-color:#90d1f6;cursor:pointer}
+#capacity-label{color:#B9E4FF;min-width:47px;text-align:right;font-variant-numeric:tabular-nums;font-size:22px;font-weight:650}
+#review-explanation{font-size:14px;color:#cedee8}
+.costs{padding:14px 0;border-top:1px solid #486377;border-bottom:1px solid #486377;margin:18px 0 12px}
+.costs div{flex:1 1 50%}
+.costs span,.costs strong{display:block}
+.costs span{font-size:15px;color:#d8e6eb}
+.costs strong{font-size:27px;line-height:1.3}
+#verdict{color:#B9E4FF;font-weight:600;font-size:16px}
+@media(max-width:720px){body{font-size:16px;padding:24px 5% 42px}table{display:block;overflow-x:auto}td,th{padding:8px 5px;font-size:14px}h2{font-size:22px}.lead{padding:12px 14px}.costbox{padding:17px}.costs{gap:9px}.costs span{font-size:14px}}
+@media print{details{display:none}img,table,.costbox{break-inside:avoid}.costbox,.costbox *{color:black!important;background:white}input[type=range]{display:none}}
+
+details{margin:16px 0;padding:13px 16px;border:1px solid #d8e1e6;border-radius:6px}
+details[open] summary{margin-bottom:15px}
+h1.title{max-width:760px;text-wrap:balance}
+
+</style>
